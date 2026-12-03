@@ -3,7 +3,7 @@
 /**
  * Plugin Name: u3a SiteWorks Contact Form
  * Description: Provides shortcodes to create a secure contact form for any email recipient
- * Version: 1.2.3
+ * Version: 1.2.4
  * Author: u3a SiteWorks team
  * Author URI: https://siteworks.u3a.org.uk/
  * Plugin URI: https://siteworks.u3a.org.uk/
@@ -14,7 +14,7 @@
 
 if (!defined('ABSPATH')) exit;
 
-define('U3A_SITEWORKS_CONTACT_FORM_VERSION', '1.2.3'); // Set to current plugin version number
+define('U3A_SITEWORKS_CONTACT_FORM_VERSION', '1.2.4'); // Set to current plugin version number
 
 // Use the plugin update service provided in the Configuration plugin
 
@@ -34,6 +34,12 @@ add_action(
     }
 );
 
+// mail error message - needs to be global!
+$u3a_contact_email_error_msg = '';
+add_action('wp_mail_failed', function($error) {
+    global $u3a_contact_email_error_msg;
+    $u3a_contact_email_error_msg = $error->get_error_message();
+});
 
 // set the page which will hold the contact form.
 // Ideally we should set this in the plugin's settings
@@ -53,9 +59,6 @@ function u3a_contact_form_activation()
 register_deactivation_hook(__FILE__, 'u3a_contact_form_deactivation');
 function u3a_contact_form_deactivation()
 {
-    /* de-register the shortcodes */
-    remove_shortcode('u3a_contact_form');
-    remove_shortcode('u3a_contact');
     $timestamp = wp_next_scheduled( 'u3a_cf_cron_hook' );
     wp_unschedule_event( $timestamp, 'u3a_cf_cron_hook' );  // unschedules all future events
 }
@@ -339,8 +342,6 @@ function u3a_contact_form_shortcode($atts)
     if (strtolower(substr($orgname, -3)) != 'u3a') {
         $orgname .= ' u3a';
     }
-    $to = $addressee . ' <' . $email . '>';
-    $reply_to = $returnName . ' <' . $returnEmail . '>';
     $phoneMsg = empty(trim($phoneNumber)) ? 'No phone number provided.' : "Phone: $phoneNumber";
     $source_text = '';
     if (!empty($contact->source_url)){
@@ -354,15 +355,18 @@ function u3a_contact_form_shortcode($atts)
     // replace eols in text with HTML line breaks
     $messageHTML = '<p>' . str_replace(PHP_EOL, '<br/>', $messageText) . '</p>';
 
-    // If using phpmailer the "From;" header will be overridden by any settings in phpmailer_init,
-    // but set here in case of use when phpmailer_init is not used.
+    $to = "$addressee <$email>";
+    $reply_to = "$returnName <$returnEmail>";
+    $message_headers = ["Reply-To: $reply_to"];
+    $copy_message_headers = [];
+
+    // If using phpmailer the "From:" header will be overridden by any settings in phpmailer_init,
+    // but set here in case this plugin is used when phpmailer is not used.
     $fromName = $returnName . ' via ' . $orgname;
     $fromEmail = 'WordPress@' . $_SERVER['HTTP_HOST'];
-    $message_headers = array(
-        'From: ' . $fromName . ' <' . $fromEmail . '>',
-        'Reply-To: ' . $reply_to,
-    );
-
+    $from = "$fromName <$fromEmail>";
+    $message_headers[] = "From: $from";
+    $copy_message_headers[] = "From: $from";
     /**
      * Filters the message headers of the email to be sent.
      *
@@ -371,14 +375,12 @@ function u3a_contact_form_shortcode($atts)
      */
     $message_headers = apply_filters('u3a_email_message_headers', $message_headers);
 
-    $copy_message_headers = array(
-        'From: ' . $fromName . ' <' . $fromEmail . '>',
-    );
-    // In case php_mailer_init is used, set FromName in an action with priority that will be run last.
+    // In the case where php_mailer_init is used, set FromName in an action with priority that will be run last.
     add_action('phpmailer_init',
+                // use ($fromName) -- takes the value when the function is defined, not when it is run!
                 function($phpmailer) use ($fromName) {
                     $phpmailer->FromName = $fromName;
-                }, 99);
+                }, 90);
 
     // Prefix the subject line with 'u3a enquiry: ' - feature OP1093
     $messageSubject = 'u3a enquiry: ' . $messageSubject;
@@ -399,8 +401,10 @@ function u3a_contact_form_shortcode($atts)
                 if ('ok'== $copy_status) {
                     $result_message .= '<p>Message copy sent to you.</p>';
                 } else {
+                    u3a_cf_handle_email_error($addressee, $email);
                     $result_message .=
-                        '<p>There was a problem sending you a message copy.</p>';
+                        "<p>Sorry, there was a problem sending you copy of the message.</p>
+                         <p>The website administrator is being notified.</p>";
                 }
             } else {
                 $result_message .=
@@ -410,16 +414,50 @@ function u3a_contact_form_shortcode($atts)
         }
         // record the message as a transient for re-post checking
         set_transient($messagehash, "true", 300);
-    // log the message
-    U3aContactFormLog::log_message($addressee, $email, $returnName, $returnEmail, $messageSubject,
-                                    $u3amember, $copy_to_user);
+        // log the message
+        U3aContactFormLog::log_message($addressee, $email, $returnName, $returnEmail, $messageSubject,
+                                       $u3amember, $copy_to_user);
     } else {
+        u3a_cf_handle_email_error($addressee, $email, $orgname);
         $result_message =
-            '<p>Sorry there was a problem sending your message. Please try again later.</p>';
+            "<p>Sorry, there was a problem sending the message .</p>
+             <p>The website administrator is being notified.</p>";
     }
-
     return $result_message;
 }
+
+
+/**
+ * Send an error message to the Site administrator.
+ * Called when wp_mail() returns having failed. 
+ */
+
+function u3a_cf_handle_email_error($addressee, $email, $orgname)
+{
+    // Override the action that set FromName
+    // (It would be better to 'remove_action' the previous action, but this isn't possible
+    // because of technical difficulties of doing this.
+    // Would all have been easier if all this were inside a class!)
+    add_action('phpmailer_init',
+                function($phpmailer) {
+                    $phpmailer->FromName = "u3a SiteWorks Contact Form";
+                }, 99);
+
+    // Send a email error report to the site admin.
+    global $u3a_contact_email_error_msg;
+    $admin_email = get_bloginfo('admin_email');
+    $to = "Site administrator <$admin_email>";
+    $messageSubject = "Contact form delivery error - $orgname";
+    $messageText = <<< END
+    <p>Error when trying to send to $addressee at $email .<br>
+    PHPMailer error message is:<br>
+    $u3a_contact_email_error_msg</p>
+    END;
+    $status = u3a_contact_mail($to, $messageSubject, $messageText);
+    // if $status !='ok' just fail silently.
+    return;
+}
+
 
 /**
  * Returns an HTML form for sending an email message to an addressee, possibly with an error message.
@@ -554,8 +592,10 @@ END;
                 function ($phpmailer) {
                     $phpmailer->AltBody = wp_strip_all_tags(str_replace('<br/>', PHP_EOL,$phpmailer->Body));
                });
+    global $u3a_contact_email_error_msg; // value will be set by hooking action 'wp_mail_failed'
+    $u3a_contact_email_error_msg = 'xxx';
     $result = wp_mail($to, $messageSubject, $html_start . $messageText . $html_end, $headers);
-    return (true === $result) ? 'ok' : 'wp_mail error';
+    return (true === $result) ? 'ok' : $u3a_contact_email_error_msg;
 }
 
 // Now functions related to the contact form page
@@ -599,4 +639,3 @@ function u3a_contact_form_delete_page()
         wp_delete_post($page[0]->ID, true);
     }
 }
-
