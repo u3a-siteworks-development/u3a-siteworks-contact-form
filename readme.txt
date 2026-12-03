@@ -60,6 +60,8 @@ Example:
 Please refer to the documentation on the [SiteWorks website](https://siteworks.u3a.org.uk/u3a-siteworks-training/)
 
 == Changelog ==
+= 1.2.4 =
+* Send error message to site admin when wp-mail fails to send an email
 = 1.2.3 =
 * Added further escaping to input fields
 = 1.2.2 =
